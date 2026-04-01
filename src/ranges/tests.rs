@@ -1,0 +1,2160 @@
+use std::{collections::BTreeMap, str::FromStr};
+
+use crate::contract::CONTRACT_NAME;
+
+use super::*;
+use cosmwasm_std::{
+    coin, coins, testing::mock_dependencies, Addr, BankMsg, CosmosMsg, Decimal, Decimal256, Event,
+    Order, Response, SignedDecimal, SubMsg, Uint128,
+};
+use cw_utils::NativeBalance;
+use proptest::prelude::*;
+use rujira_rs::{
+    exchange::{SwapContext, SwapItem, Swapper},
+    fin::{Denoms, RangeConfig, Side, SwapRequest, Tick},
+};
+
+#[test]
+fn cl_pricing() {
+    let scl = Scl::new(
+        Decimal::from_str("4000").unwrap(),
+        Decimal::from_str("3000").unwrap(),
+        SignedDecimal::zero(),
+    );
+
+    let price = scl.price(
+        Decimal::from_str("100000").unwrap(),
+        Decimal::from_str("401992761").unwrap(),
+    );
+    assert!(price >= Decimal::from_str("3499").unwrap());
+    assert!(price <= Decimal::from_str("3501").unwrap());
+}
+
+#[test]
+fn range_offer_iter_simple() {
+    let mut deps = mock_dependencies();
+    let tick = Tick::new(8);
+    let owner = Addr::unchecked("owner");
+
+    let range = Range::new(
+        deps.as_mut().storage,
+        &tick,
+        &Decimal::zero(),
+        owner.clone(),
+        RangeConfig {
+            high: Decimal::from_str("4").unwrap(),
+            low: Decimal::from_str("3").unwrap(),
+            skew: SignedDecimal::zero(),
+            spread: Decimal::permille(10),
+            fee: Decimal::zero(),
+        },
+        (
+            Decimal::from_str("100000000").unwrap(),
+            Decimal::from_str("401992761").unwrap(),
+        ),
+    )
+    .unwrap();
+    range.save(deps.as_mut().storage).unwrap();
+
+    let bids: Vec<RangeOffer> =
+        RangeOfferIter::new(deps.as_ref().storage, &Side::Quote, &Decimal::permille(50)).collect();
+    let asks: Vec<RangeOffer> =
+        RangeOfferIter::new(deps.as_ref().storage, &Side::Base, &Decimal::permille(50)).collect();
+
+    assert_eq!(asks[2].clone().end, Decimal::from_str("4").unwrap());
+    assert_eq!(
+        asks[2].clone().start,
+        Decimal::from_str("3.89733761025").unwrap()
+    );
+
+    assert_eq!(
+        asks[2].clone().total,
+        Decimal::from_str("18951742.602563109960085208").unwrap()
+    );
+
+    assert_eq!(asks[1].clone().end, asks[2].start);
+    assert_eq!(
+        asks[1].clone().start,
+        Decimal::from_str("3.711750105").unwrap()
+    );
+    assert_eq!(
+        asks[1].clone().total,
+        Decimal::from_str("36234671.515173128318978003").unwrap()
+    );
+    assert_eq!(asks[0].clone().end, asks[1].start);
+    assert_eq!(
+        asks[0].clone().start,
+        Decimal::from_str("3.5350001").unwrap()
+    );
+    assert_eq!(
+        asks[0].clone().total,
+        Decimal::from_str("37129489.503669772783849206").unwrap()
+    );
+    assert_eq!(bids[0].clone().start, Decimal::from_str("3.465").unwrap());
+    assert_eq!(
+        bids[0].clone().total,
+        Decimal::from_str("136528395.368027048758656383").unwrap()
+    );
+    assert_eq!(bids[1].clone().start, Decimal::from_str("3.29175").unwrap());
+    assert_eq!(
+        bids[1].clone().total,
+        Decimal::from_str("133071419.187892840172701399").unwrap()
+    );
+
+    // Ensure we're not over-allocating
+    let total = bids.iter().fold(Decimal::zero(), |a, v| a + v.total);
+    assert!(total <= range.quote);
+    let total = asks.iter().fold(Decimal::zero(), |a, v| a + v.total);
+    assert!(total <= range.base);
+}
+
+#[test]
+fn range_offer_iter_dual() {
+    let mut deps = mock_dependencies();
+    let tick = Tick::new(8);
+    let owner = Addr::unchecked("owner");
+
+    let range_1 = Range::new(
+        deps.as_mut().storage,
+        &tick,
+        &Decimal::zero(),
+        owner.clone(),
+        RangeConfig {
+            high: Decimal::from_str("4").unwrap(),
+            low: Decimal::from_str("3").unwrap(),
+            skew: SignedDecimal::zero(),
+            spread: Decimal::permille(10),
+            fee: Decimal::zero(),
+        },
+        (
+            Decimal::from_str("100000000").unwrap(),
+            Decimal::from_str("401992761").unwrap(),
+        ),
+    )
+    .unwrap();
+    range_1.save(deps.as_mut().storage).unwrap();
+
+    let range_2 = Range::new(
+        deps.as_mut().storage,
+        &tick,
+        &Decimal::zero(),
+        owner.clone(),
+        RangeConfig {
+            high: Decimal::from_str("5").unwrap(),
+            low: Decimal::from_str("2").unwrap(),
+            skew: SignedDecimal::zero(),
+            spread: Decimal::permille(10),
+            fee: Decimal::zero(),
+        },
+        (
+            Decimal::from_str("100000000").unwrap(),
+            Decimal::from_str("401992761").unwrap(),
+        ),
+    )
+    .unwrap();
+    range_2.save(deps.as_mut().storage).unwrap();
+
+    let asks: Vec<RangeOffer> =
+        RangeOfferIter::new(deps.as_ref().storage, &Side::Base, &Decimal::permille(50))
+            .take(20)
+            .collect::<Vec<RangeOffer>>();
+
+    // Range 2 is better priced and has a wider range. we should have complete overlap with 1
+    assert_eq!(asks[0].clone().start, range_2.ask);
+    assert_eq!(asks[0].clone().end, asks[1].clone().start);
+    assert_eq!(asks[0].clone().ranges.len(), 1);
+    assert_eq!(
+        asks[0].clone().total,
+        Decimal::from_str("12960920.688452404486250876").unwrap()
+    );
+    assert_eq!(
+        asks[0].clone().ranges[0].clone().0.idx,
+        Uint128::from(2u128)
+    );
+
+    assert_eq!(asks[1].clone().ranges.len(), 1);
+    assert_eq!(
+        asks[1].clone().total,
+        Decimal::from_str("974989.413322793217877724").unwrap()
+    );
+    assert_eq!(
+        asks[1].clone().start,
+        Decimal::from_str("3.521878395").unwrap()
+    );
+    // Check we have a definite stop at the bid limit
+    assert_eq!(asks[1].clone().end, range_1.ask);
+
+    assert_eq!(asks[2].clone().ranges.len(), 2);
+    assert_eq!(
+        asks[2].clone().total,
+        Decimal::from_str("49754555.775273595516920332").unwrap()
+    );
+    assert_eq!(asks[2].clone().start, range_1.ask);
+    assert_eq!(asks[3].clone().ranges.len(), 2);
+    assert_eq!(
+        asks[3].clone().total,
+        Decimal::from_str("48555474.610611363768090342").unwrap()
+    );
+    assert_eq!(
+        asks[3].clone().start,
+        Decimal::from_str("3.711750105").unwrap()
+    );
+    assert_eq!(asks[5].clone().ranges.len(), 1);
+    assert_eq!(
+        asks[5].clone().total,
+        Decimal::from_str("11868569.739550264659847164").unwrap()
+    );
+    assert_eq!(asks[5].clone().start, range_1.high);
+    assert_eq!(asks[6].clone().ranges.len(), 1);
+    assert_eq!(asks[9].clone().end, range_2.high);
+}
+
+#[test]
+fn range_offer_iter_sparse() {
+    // Ensure that we skip gaps between non overlappoing ranges
+    let mut deps = mock_dependencies();
+    let tick = Tick::new(8);
+    let owner = Addr::unchecked("owner");
+
+    let range_1 = Range::new(
+        deps.as_mut().storage,
+        &tick,
+        &Decimal::zero(),
+        owner.clone(),
+        RangeConfig {
+            high: Decimal::from_str("4").unwrap(),
+            low: Decimal::from_str("3").unwrap(),
+            skew: SignedDecimal::zero(),
+            spread: Decimal::permille(10),
+            fee: Decimal::zero(),
+        },
+        (
+            Decimal::from_str("100000000").unwrap(),
+            Decimal::from_str("401992761").unwrap(),
+        ),
+    )
+    .unwrap();
+    range_1.save(deps.as_mut().storage).unwrap();
+
+    let range_2 = Range::new(
+        deps.as_mut().storage,
+        &tick,
+        &Decimal::zero(),
+        owner.clone(),
+        RangeConfig {
+            high: Decimal::from_str("12").unwrap(),
+            low: Decimal::from_str("10").unwrap(),
+            skew: SignedDecimal::zero(),
+            spread: Decimal::permille(10),
+            fee: Decimal::zero(),
+        },
+        (Decimal::from_str("100000000").unwrap(), Decimal::zero()),
+    )
+    .unwrap();
+    range_2.save(deps.as_mut().storage).unwrap();
+
+    let asks: Vec<RangeOffer> =
+        RangeOfferIter::new(deps.as_ref().storage, &Side::Base, &Decimal::permille(50))
+            .take(20)
+            .collect::<Vec<RangeOffer>>();
+
+    assert_eq!(asks[0].clone().start, range_1.ask);
+    assert_eq!(
+        asks[0].clone().total,
+        Decimal::from_str("37129489.503669772783849206").unwrap()
+    );
+    assert_eq!(asks[0].clone().ranges.len(), 1);
+    assert_eq!(asks[0].clone().ranges[0].clone().0.idx, Uint128::one());
+    assert_eq!(asks[2].clone().end, range_1.high);
+    assert_eq!(asks[2].clone().ranges[0].clone().0.idx, Uint128::one());
+
+    assert_eq!(asks[3].clone().start, range_2.ask);
+    assert_eq!(asks[3].clone().ranges[0].clone().0.idx, Uint128::new(2));
+    assert_eq!(asks[6].clone().end, range_2.high);
+    assert_eq!(asks[6].clone().ranges[0].clone().0.idx, Uint128::new(2));
+}
+
+#[test]
+fn range_offer_iter_terminates() {
+    let mut deps = mock_dependencies();
+    let tick = Tick::new(8);
+    let owner = Addr::unchecked("owner");
+
+    let range = Range::new(
+        deps.as_mut().storage,
+        &tick,
+        &Decimal::zero(),
+        owner.clone(),
+        RangeConfig {
+            high: Decimal::from_str("4").unwrap(),
+            low: Decimal::from_str("3").unwrap(),
+            skew: SignedDecimal::zero(),
+            spread: Decimal::permille(10),
+            fee: Decimal::zero(),
+        },
+        (
+            Decimal::from_str("100000000").unwrap(),
+            Decimal::from_str("401992761").unwrap(),
+        ),
+    )
+    .unwrap();
+    range.save(deps.as_mut().storage).unwrap();
+
+    let last = RangeOfferIter::new(deps.as_ref().storage, &Side::Quote, &Decimal::permille(50))
+        .last()
+        .unwrap();
+    assert_eq!(last.clone().start, Decimal::from_str("3.1271625").unwrap());
+    assert_eq!(last.clone().end, range.low);
+    assert_eq!(
+        last.clone().total,
+        Decimal::from_str("105229065.149692074687665244").unwrap()
+    );
+
+    let last = RangeOfferIter::new(deps.as_ref().storage, &Side::Base, &Decimal::permille(50))
+        .last()
+        .unwrap();
+
+    assert_eq!(
+        last.clone().start,
+        Decimal::from_str("3.89733761025").unwrap()
+    );
+    assert_eq!(last.clone().end, range.high);
+}
+
+#[test]
+fn range_offer_swap_partial_fill() {
+    let mut offer = RangeOffer {
+        side: Side::Quote,
+        start: Decimal::from_str("2").unwrap(),
+        end: Decimal::from_str("3").unwrap(),
+        total: Decimal::from_str("600").unwrap(),
+        effective_rate: Decimal256::from_str("2").unwrap(),
+        ranges: vec![
+            (
+                Range {
+                    idx: Uint128::one(),
+                    fees: [Decimal::zero(), Decimal::zero()],
+                    owner: Addr::unchecked(""),
+                    high: Decimal::from_str("4").unwrap(),
+                    low: Decimal::from_str("4").unwrap(),
+                    skew: SignedDecimal::zero(),
+                    spread: Decimal::zero(),
+                    fee: Decimal::zero(),
+                    base: Decimal::from_str("200").unwrap(),
+                    quote: Decimal::from_str("400").unwrap(),
+                    price: Decimal::from_str("2").unwrap(),
+                    ask: Decimal::from_str("2").unwrap(),
+                    bid: Decimal::from_str("2").unwrap(),
+                    base_allocated: Decimal::zero(),
+                    quote_allocated: Decimal::zero(),
+                },
+                Decimal::from_str("400").unwrap(),
+            ),
+            (
+                Range {
+                    idx: Uint128::new(2),
+                    fees: [Decimal::zero(), Decimal::zero()],
+                    owner: Addr::unchecked(""),
+                    high: Decimal::from_str("4").unwrap(),
+                    low: Decimal::from_str("4").unwrap(),
+                    skew: SignedDecimal::zero(),
+                    spread: Decimal::zero(),
+                    fee: Decimal::zero(),
+                    base: Decimal::from_str("100").unwrap(),
+                    quote: Decimal::from_str("200").unwrap(),
+                    price: Decimal::from_str("2").unwrap(),
+                    ask: Decimal::from_str("2").unwrap(),
+                    bid: Decimal::from_str("2").unwrap(),
+                    base_allocated: Decimal::zero(),
+                    quote_allocated: Decimal::zero(),
+                },
+                Decimal::from_str("200").unwrap(),
+            ),
+        ],
+    };
+    let mut ctx = RangeContext::new(
+        Addr::unchecked(""),
+        Decimal::zero(),
+        Denoms::new("base", "quote"),
+        Tick::new(8),
+    );
+    let (offer_consumed, bids_returned, _) = offer.swap(&mut ctx, Uint128::from(50u128)).unwrap();
+
+    assert_eq!(offer_consumed, Uint128::from(50u128));
+    assert_eq!(bids_returned, Uint128::from(100u128));
+    let r = ctx.ranges.get(&Uint128::one()).unwrap();
+    assert_eq!(r.base, Decimal::from_str("233.333333333333333333").unwrap());
+    assert_eq!(
+        r.quote,
+        Decimal::from_str("333.333333333333333334").unwrap()
+    );
+
+    let r = ctx.ranges.get(&Uint128::new(2)).unwrap();
+    assert_eq!(r.base, Decimal::from_str("116.666666666666666667").unwrap());
+    assert_eq!(
+        r.quote,
+        Decimal::from_str("166.666666666666666666").unwrap()
+    );
+}
+
+#[test]
+fn range_offer_swap_overfill() {
+    let mut offer = RangeOffer {
+        side: Side::Quote,
+        start: Decimal::from_str("2").unwrap(),
+        end: Decimal::from_str("3").unwrap(),
+        total: Decimal::from_str("600").unwrap(),
+        effective_rate: Decimal256::from_str("2").unwrap(),
+        ranges: vec![
+            (
+                Range {
+                    idx: Uint128::one(),
+                    fees: [Decimal::zero(), Decimal::zero()],
+                    owner: Addr::unchecked(""),
+                    high: Decimal::from_str("4").unwrap(),
+                    low: Decimal::from_str("4").unwrap(),
+                    skew: SignedDecimal::zero(),
+                    spread: Decimal::zero(),
+                    fee: Decimal::zero(),
+                    base: Decimal::from_str("200").unwrap(),
+                    quote: Decimal::from_str("400").unwrap(),
+                    price: Decimal::from_str("2").unwrap(),
+                    ask: Decimal::from_str("2").unwrap(),
+                    bid: Decimal::from_str("2").unwrap(),
+                    base_allocated: Decimal::zero(),
+                    quote_allocated: Decimal::zero(),
+                },
+                Decimal::from_str("400").unwrap(),
+            ),
+            (
+                Range {
+                    idx: Uint128::new(2),
+                    fees: [Decimal::zero(), Decimal::zero()],
+                    owner: Addr::unchecked(""),
+                    high: Decimal::from_str("4").unwrap(),
+                    low: Decimal::from_str("4").unwrap(),
+                    skew: SignedDecimal::zero(),
+                    spread: Decimal::zero(),
+                    fee: Decimal::zero(),
+                    base: Decimal::from_str("100").unwrap(),
+                    quote: Decimal::from_str("200").unwrap(),
+                    price: Decimal::from_str("2").unwrap(),
+                    ask: Decimal::from_str("2").unwrap(),
+                    bid: Decimal::from_str("2").unwrap(),
+                    base_allocated: Decimal::zero(),
+                    quote_allocated: Decimal::zero(),
+                },
+                Decimal::from_str("200").unwrap(),
+            ),
+        ],
+    };
+    let mut ctx = RangeContext::new(
+        Addr::unchecked(""),
+        Decimal::zero(),
+        Denoms::new("base", "quote"),
+        Tick::new(8),
+    );
+    let (offer_consumed, bids_returned, _) = offer.swap(&mut ctx, Uint128::from(500u128)).unwrap();
+
+    assert_eq!(offer_consumed, Uint128::from(300u128));
+    assert_eq!(bids_returned, Uint128::from(600u128));
+
+    let r = ctx.ranges.get(&Uint128::one()).unwrap();
+    assert_eq!(r.base, Decimal::from_str("400").unwrap());
+    assert_eq!(r.quote, Decimal::zero());
+
+    let r = ctx.ranges.get(&Uint128::new(2)).unwrap();
+    assert_eq!(r.base, Decimal::from_str("200").unwrap());
+    assert_eq!(r.quote, Decimal::zero());
+}
+
+#[test]
+fn range_offer_swap_partial_fill_base() {
+    let mut offer = RangeOffer {
+        side: Side::Base,
+        start: Decimal::from_str("2").unwrap(),
+        end: Decimal::from_str("3").unwrap(),
+        total: Decimal::from_str("300").unwrap(),
+        effective_rate: Decimal256::from_str("2").unwrap(),
+        ranges: vec![
+            (
+                Range {
+                    idx: Uint128::one(),
+                    fees: [Decimal::zero(), Decimal::zero()],
+                    owner: Addr::unchecked(""),
+                    high: Decimal::from_str("4").unwrap(),
+                    low: Decimal::from_str("4").unwrap(),
+                    skew: SignedDecimal::zero(),
+                    spread: Decimal::zero(),
+                    fee: Decimal::zero(),
+                    base: Decimal::from_str("200").unwrap(),
+                    quote: Decimal::from_str("400").unwrap(),
+                    price: Decimal::from_str("2").unwrap(),
+                    ask: Decimal::from_str("2").unwrap(),
+                    bid: Decimal::from_str("2").unwrap(),
+                    base_allocated: Decimal::zero(),
+                    quote_allocated: Decimal::zero(),
+                },
+                Decimal::from_str("200").unwrap(),
+            ),
+            (
+                Range {
+                    idx: Uint128::new(2),
+                    fees: [Decimal::zero(), Decimal::zero()],
+                    owner: Addr::unchecked(""),
+                    high: Decimal::from_str("4").unwrap(),
+                    low: Decimal::from_str("4").unwrap(),
+                    skew: SignedDecimal::zero(),
+                    spread: Decimal::zero(),
+                    fee: Decimal::zero(),
+                    base: Decimal::from_str("100").unwrap(),
+                    quote: Decimal::from_str("200").unwrap(),
+                    price: Decimal::from_str("2").unwrap(),
+                    ask: Decimal::from_str("2").unwrap(),
+                    bid: Decimal::from_str("2").unwrap(),
+                    base_allocated: Decimal::zero(),
+                    quote_allocated: Decimal::zero(),
+                },
+                Decimal::from_str("100").unwrap(),
+            ),
+        ],
+    };
+
+    let mut ctx = RangeContext::new(
+        Addr::unchecked(""),
+        Decimal::zero(),
+        Denoms::new("base", "quote"),
+        Tick::new(8),
+    );
+    let (offer_consumed, bids_returned, _) = offer.swap(&mut ctx, Uint128::from(100u128)).unwrap();
+
+    assert_eq!(offer_consumed, Uint128::from(100u128));
+    assert_eq!(bids_returned, Uint128::from(50u128));
+
+    let r = ctx.ranges.get(&Uint128::one()).unwrap();
+    assert_eq!(r.base, Decimal::from_str("166.666666666666666667").unwrap());
+    assert_eq!(
+        r.quote,
+        Decimal::from_str("466.666666666666666666").unwrap()
+    );
+
+    let r = ctx.ranges.get(&Uint128::new(2)).unwrap();
+    assert_eq!(r.base, Decimal::from_str("83.333333333333333333").unwrap());
+    assert_eq!(
+        r.quote,
+        Decimal::from_str("233.333333333333333334").unwrap()
+    );
+}
+
+#[test]
+fn range_offer_swap_overfill_base() {
+    let mut offer = RangeOffer {
+        side: Side::Base,
+        start: Decimal::from_str("2").unwrap(),
+        end: Decimal::from_str("3").unwrap(),
+        total: Decimal::from_str("300").unwrap(),
+        effective_rate: Decimal256::from_str("2").unwrap(),
+        ranges: vec![
+            (
+                Range {
+                    idx: Uint128::one(),
+                    fees: [Decimal::zero(), Decimal::zero()],
+                    owner: Addr::unchecked(""),
+                    high: Decimal::from_str("4").unwrap(),
+                    low: Decimal::from_str("4").unwrap(),
+                    skew: SignedDecimal::zero(),
+                    spread: Decimal::zero(),
+                    fee: Decimal::zero(),
+                    base: Decimal::from_str("200").unwrap(),
+                    quote: Decimal::from_str("400").unwrap(),
+                    price: Decimal::from_str("2").unwrap(),
+                    ask: Decimal::from_str("2").unwrap(),
+                    bid: Decimal::from_str("2").unwrap(),
+                    base_allocated: Decimal::zero(),
+                    quote_allocated: Decimal::zero(),
+                },
+                Decimal::from_str("200").unwrap(),
+            ),
+            (
+                Range {
+                    idx: Uint128::new(2),
+                    fees: [Decimal::zero(), Decimal::zero()],
+                    owner: Addr::unchecked(""),
+                    high: Decimal::from_str("4").unwrap(),
+                    low: Decimal::from_str("4").unwrap(),
+                    skew: SignedDecimal::zero(),
+                    spread: Decimal::zero(),
+                    fee: Decimal::zero(),
+                    base: Decimal::from_str("100").unwrap(),
+                    quote: Decimal::from_str("200").unwrap(),
+                    price: Decimal::from_str("2").unwrap(),
+                    ask: Decimal::from_str("2").unwrap(),
+                    bid: Decimal::from_str("2").unwrap(),
+                    base_allocated: Decimal::zero(),
+                    quote_allocated: Decimal::zero(),
+                },
+                Decimal::from_str("100").unwrap(),
+            ),
+        ],
+    };
+
+    let mut ctx = RangeContext::new(
+        Addr::unchecked(""),
+        Decimal::zero(),
+        Denoms::new("base", "quote"),
+        Tick::new(8),
+    );
+    let (offer_consumed, bids_returned, _) = offer.swap(&mut ctx, Uint128::from(5000u128)).unwrap();
+
+    assert_eq!(offer_consumed, Uint128::from(600u128));
+    assert_eq!(bids_returned, Uint128::from(300u128));
+
+    let r = ctx.ranges.get(&Uint128::one()).unwrap();
+    assert_eq!(r.base, Decimal::zero());
+    assert_eq!(r.quote, Decimal::from_str("800").unwrap());
+
+    let r = ctx.ranges.get(&Uint128::new(2)).unwrap();
+    assert_eq!(r.base, Decimal::zero());
+    assert_eq!(r.quote, Decimal::from_str("400").unwrap());
+}
+
+#[test]
+fn range_offer_commit_changes() {
+    let mut deps = mock_dependencies();
+    let tick = Tick::new(8);
+    let owner = Addr::unchecked("owner");
+
+    let mut range = Range::new(
+        deps.as_mut().storage,
+        &tick,
+        &Decimal::zero(),
+        owner.clone(),
+        RangeConfig {
+            high: Decimal::from_str("4").unwrap(),
+            low: Decimal::from_str("3").unwrap(),
+            skew: SignedDecimal::zero(),
+            spread: Decimal::permille(10),
+            fee: Decimal::zero(),
+        },
+        (
+            Decimal::from_str("100000000").unwrap(),
+            Decimal::from_str("401992761").unwrap(),
+        ),
+    )
+    .unwrap();
+    range.save(deps.as_mut().storage).unwrap();
+
+    let bids: Vec<RangeOffer> =
+        RangeOfferIter::new(deps.as_ref().storage, &Side::Quote, &Decimal::permille(50))
+            .take(2)
+            .collect::<Vec<RangeOffer>>();
+    assert_eq!(bids[0].clone().start, Decimal::from_str("3.465").unwrap());
+    assert_eq!(
+        bids[0].clone().total,
+        Decimal::from_str("136528395.368027048758656383").unwrap()
+    );
+
+    // Swap less then the first bid
+    assert_eq!(
+        range.price,
+        Decimal::from_str("3.500000000130949811").unwrap()
+    );
+    assert_eq!(range.ask, Decimal::from_str("3.5350001").unwrap());
+    assert_eq!(range.bid, Decimal::from_str("3.465").unwrap());
+
+    let mut ctx = RangeContext::new(
+        Addr::unchecked(""),
+        Decimal::zero(),
+        Denoms::new("base", "quote"),
+        tick.clone(),
+    );
+    range.swap(
+        &mut ctx,
+        &Side::Quote,
+        Decimal::from_str("1000000").unwrap(),
+        Decimal::from_str("3495000").unwrap(),
+    );
+    assert_eq!(range.quote, Decimal::from_str("398497761").unwrap());
+    assert_eq!(range.base, Decimal::from_str("101000000").unwrap());
+    assert_eq!(
+        range.price,
+        Decimal::from_str("3.495485042631049667").unwrap()
+    );
+    assert_eq!(range.ask, Decimal::from_str("3.5304399").unwrap());
+    assert_eq!(range.bid, Decimal::from_str("3.4605301").unwrap());
+}
+
+#[test]
+fn range_offer_iter_commit_changes() {
+    let mut deps = mock_dependencies();
+    let tick = Tick::new(8);
+    let owner = Addr::unchecked("owner");
+
+    let range = Range::new(
+        deps.as_mut().storage,
+        &tick,
+        &Decimal::zero(),
+        owner.clone(),
+        RangeConfig {
+            high: Decimal::from_str("4").unwrap(),
+            low: Decimal::from_str("3").unwrap(),
+            skew: SignedDecimal::zero(),
+            spread: Decimal::permille(10),
+            fee: Decimal::zero(),
+        },
+        (
+            Decimal::from_str("100000000").unwrap(),
+            Decimal::from_str("401992761").unwrap(),
+        ),
+    )
+    .unwrap();
+    let deps_mut = deps.as_mut();
+    range.save(deps_mut.storage).unwrap();
+    let mut swapper = Swapper::new(
+        CONTRACT_NAME,
+        RangeContext::new(
+            Addr::unchecked(""),
+            Decimal::zero(),
+            Denoms::new("base", "quote"),
+            Tick::new(8),
+        ),
+        Uint128::new(1000000),
+        rujira_rs::fin::SwapRequest::Yolo {
+            to: None,
+            callback: None,
+        },
+        Decimal::zero(),
+    );
+
+    let res = {
+        let mut iter: RangeOfferIter<'_> =
+            RangeOfferIter::new(deps_mut.storage, &Side::Quote, &Decimal::permille(50));
+        swapper.swap(&mut iter).unwrap()
+    };
+    assert_eq!(res.consumed_offer, Uint128::new(1_000_000));
+    // return_amount reflects curve-effective pricing (ΔY/ΔX) instead of slice boundary
+    assert_eq!(res.return_amount, Uint128::new(3_377_264));
+
+    swapper
+        .context
+        .commit(deps_mut.storage, Response::default())
+        .unwrap();
+
+    let _range = Range::load(deps.as_ref().storage, Uint128::one()).unwrap();
+}
+
+#[test]
+fn range_swap_allocates_fees() {
+    let mut range = Range {
+        idx: Uint128::one(),
+        fees: [Decimal::zero(), Decimal::zero()],
+        owner: Addr::unchecked(""),
+        high: Decimal::from_str("4").unwrap(),
+        low: Decimal::from_str("4").unwrap(),
+        skew: SignedDecimal::zero(),
+        spread: Decimal::zero(),
+        fee: Decimal::percent(5),
+        base: Decimal::from_str("200").unwrap(),
+        quote: Decimal::from_str("400").unwrap(),
+        price: Decimal::from_str("2").unwrap(),
+        ask: Decimal::from_str("2").unwrap(),
+        bid: Decimal::from_str("2").unwrap(),
+        base_allocated: Decimal::zero(),
+        quote_allocated: Decimal::zero(),
+    };
+
+    let mut ctx = RangeContext::new(
+        Addr::unchecked(""),
+        Decimal::zero(),
+        Denoms::new("base", "quote"),
+        Tick::new(8),
+    );
+    range.swap(
+        &mut ctx,
+        &Side::Base,
+        Decimal::from_str("200").unwrap(),
+        Decimal::from_str("100").unwrap(),
+    );
+
+    assert_eq!(range.quote, Decimal::from_str("590").unwrap());
+    assert_eq!(range.base, Decimal::from_str("100").unwrap());
+    assert_eq!(
+        range.fees,
+        [Decimal::zero(), Decimal::from_str("10").unwrap()]
+    );
+
+    range.swap(
+        &mut ctx,
+        &Side::Quote,
+        Decimal::from_str("50").unwrap(),
+        Decimal::from_str("100").unwrap(),
+    );
+
+    assert_eq!(range.quote, Decimal::from_str("490").unwrap());
+    assert_eq!(range.base, Decimal::from_str("147.5").unwrap());
+    assert_eq!(
+        range.fees,
+        [
+            Decimal::from_str("2.5").unwrap(),
+            Decimal::from_str("10").unwrap()
+        ]
+    );
+}
+
+#[test]
+fn test_range_commit_fee() {
+    let mut deps = mock_dependencies();
+    let denoms = Denoms::new("btc", "usdc");
+    let mut ctx = RangeContext::new(
+        Addr::unchecked("fee-address"),
+        Decimal::percent(5),
+        denoms.clone(),
+        Tick::new(6),
+    );
+
+    RangeOffer {
+        side: Side::Quote,
+        start: Decimal::from_str("2").unwrap(),
+        total: Decimal::from_str("600").unwrap(),
+        effective_rate: Decimal256::from_str("2").unwrap(),
+        ranges: vec![
+            (
+                Range {
+                    idx: Uint128::one(),
+                    fees: [Decimal::zero(), Decimal::zero()],
+                    owner: Addr::unchecked(""),
+                    high: Decimal::from_str("4").unwrap(),
+                    low: Decimal::from_str("4").unwrap(),
+                    skew: SignedDecimal::zero(),
+                    spread: Decimal::zero(),
+                    fee: Decimal::zero(),
+                    base: Decimal::from_str("200").unwrap(),
+                    quote: Decimal::from_str("400").unwrap(),
+                    price: Decimal::from_str("2").unwrap(),
+                    ask: Decimal::from_str("2").unwrap(),
+                    bid: Decimal::from_str("2").unwrap(),
+                    base_allocated: Decimal::zero(),
+                    quote_allocated: Decimal::zero(),
+                },
+                Decimal::from_str("400").unwrap(),
+            ),
+            (
+                Range {
+                    idx: Uint128::new(2),
+                    fees: [Decimal::zero(), Decimal::zero()],
+                    owner: Addr::unchecked(""),
+                    high: Decimal::from_str("4").unwrap(),
+                    low: Decimal::from_str("4").unwrap(),
+                    skew: SignedDecimal::zero(),
+                    spread: Decimal::zero(),
+                    fee: Decimal::zero(),
+                    base: Decimal::from_str("100").unwrap(),
+                    quote: Decimal::from_str("200").unwrap(),
+                    price: Decimal::from_str("2").unwrap(),
+                    ask: Decimal::from_str("2").unwrap(),
+                    bid: Decimal::from_str("2").unwrap(),
+                    base_allocated: Decimal::zero(),
+                    quote_allocated: Decimal::zero(),
+                },
+                Decimal::from_str("200").unwrap(),
+            ),
+        ],
+        end: Decimal::from_str("3").unwrap(),
+    }
+    .swap(&mut ctx, Uint128::new(1000))
+    .unwrap();
+
+    let res = ctx
+        .commit(deps.as_mut().storage, Response::default())
+        .unwrap();
+
+    // We're selling BTC into the quote side
+    // 1000 BTC = 2000 USDC
+    // Fee should be 5% of the 300 BTC bought by the 600 USDC available
+
+    assert_eq!(
+        res.messages,
+        vec![SubMsg::reply_never(CosmosMsg::Bank(BankMsg::Send {
+            to_address: "fee-address".to_string(),
+            amount: coins(15, "btc"),
+        }))]
+    );
+
+    assert_eq!(
+        res.events,
+        vec![
+            Event::new("rujira-fin/range.fee").add_attributes(vec![("base", "15"), ("quote", "0")])
+        ]
+    );
+}
+
+#[test]
+fn range_withdraw() {
+    let mut deps = mock_dependencies();
+    let tick = Tick::new(8);
+    let owner = Addr::unchecked("owner");
+
+    let mut range = Range::new(
+        deps.as_mut().storage,
+        &tick,
+        &Decimal::zero(),
+        owner.clone(),
+        RangeConfig {
+            high: Decimal::from_str("4").unwrap(),
+            low: Decimal::from_str("3").unwrap(),
+            skew: SignedDecimal::zero(),
+            spread: Decimal::permille(10),
+            fee: Decimal::zero(),
+        },
+        (
+            Decimal::from_str("100000000").unwrap(),
+            Decimal::from_str("200000000").unwrap(),
+        ),
+    )
+    .unwrap();
+    range.save(deps.as_mut().storage).unwrap();
+
+    let res = range.withdraw(
+        &Denoms::new("base", "quote"),
+        Decimal::from_ratio(1u128, 3u128),
+    );
+
+    assert_eq!(range.base, Decimal::from_str("66666667").unwrap());
+    assert_eq!(range.quote, Decimal::from_str("133333334").unwrap());
+    assert_eq!(
+        res,
+        Some(NativeBalance(vec![
+            coin(33333333, "base"),
+            coin(66666666, "quote"),
+        ]))
+    )
+}
+
+fn range_inputs() -> impl Strategy<Value = (u64, u64, u128, u128, u64)> {
+    (100000u64..900000u64).prop_flat_map(|low| {
+        (
+            Just(low),
+            (low + 1)..1_000_000u64,
+            1u128..1_000_000u128,
+            1u128..1_000_000u128,
+            1u64..900u64,
+        )
+    })
+}
+
+fn assert_range_offer_invariants(
+    storage: &dyn cosmwasm_std::Storage,
+    side: Side,
+    delta: Decimal,
+    ranges: &BTreeMap<Uint128, Range>,
+) -> Result<(), TestCaseError> {
+    let mut totals: BTreeMap<Uint128, Decimal> = BTreeMap::new();
+
+    for offer in RangeOfferIter::new(storage, &side, &delta) {
+        for (range, amount) in &offer.ranges {
+            let entry = totals.entry(range.idx).or_insert(Decimal::zero());
+            *entry += *amount;
+
+            match side {
+                Side::Base => {
+                    prop_assert!(offer.start >= range.ask);
+                    prop_assert!(offer.start <= range.high);
+                }
+                Side::Quote => {
+                    prop_assert!(offer.start <= range.bid);
+                    prop_assert!(offer.start >= range.low);
+                }
+            }
+        }
+    }
+
+    for (idx, total) in totals {
+        let range = ranges.get(&idx).unwrap();
+        let cap = match side {
+            Side::Base => range.base,
+            Side::Quote => range.quote,
+        };
+        prop_assert!(total <= cap);
+    }
+
+    Ok(())
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig { cases: 64, ..ProptestConfig::default() })]
+    #[test]
+    fn range_offer_iter_invariants(range_inputs in prop::collection::vec(range_inputs(), 1..20)) {
+        let mut deps = mock_dependencies();
+        let tick = Tick::new(6);
+        let owner = Addr::unchecked("owner");
+        let mut ranges: BTreeMap<Uint128, Range> = BTreeMap::new();
+
+        for (low, high, base, quote, spread_permille) in range_inputs {
+            let range = Range::new(
+                deps.as_mut().storage,
+                &tick,
+                &Decimal::zero(),
+                owner.clone(),
+                RangeConfig {
+                    high: Decimal::from_atomics(high as u128, 0).unwrap(),
+                    low: Decimal::from_atomics(low as u128, 0).unwrap(),
+                    skew: SignedDecimal::zero(),
+                    spread: Decimal::permille(spread_permille),
+                    fee: Decimal::zero(),
+                },
+                (Decimal::from_atomics(base, 0).unwrap(), Decimal::from_atomics(quote, 0).unwrap()),
+            )
+            .unwrap();
+            range.save(deps.as_mut().storage).unwrap();
+            ranges.insert(range.idx, range);
+        }
+
+        let delta = Decimal::permille(50);
+        assert_range_offer_invariants(deps.as_ref().storage, Side::Base, delta, &ranges)?;
+        assert_range_offer_invariants(deps.as_ref().storage, Side::Quote, delta, &ranges)?;
+    }
+}
+
+#[test]
+fn scl_zero_skew_matches_cl() {
+    let mut deps = mock_dependencies();
+    let tick = Tick::new(8);
+    let owner = Addr::unchecked("owner");
+
+    let range = Range::new(
+        deps.as_mut().storage,
+        &tick,
+        &Decimal::zero(),
+        owner.clone(),
+        RangeConfig {
+            high: Decimal::from_str("4").unwrap(),
+            low: Decimal::from_str("3").unwrap(),
+            skew: SignedDecimal::zero(),
+            spread: Decimal::permille(10),
+            fee: Decimal::zero(),
+        },
+        (
+            Decimal::from_str("100000000").unwrap(),
+            Decimal::from_str("401992761").unwrap(),
+        ),
+    )
+    .unwrap();
+    range.save(deps.as_mut().storage).unwrap();
+
+    let asks: Vec<RangeOffer> =
+        RangeOfferIter::new(deps.as_ref().storage, &Side::Base, &Decimal::permille(50)).collect();
+    let bids: Vec<RangeOffer> =
+        RangeOfferIter::new(deps.as_ref().storage, &Side::Quote, &Decimal::permille(50)).collect();
+
+    assert_eq!(
+        range.price,
+        Decimal::from_str("3.500000000130949811").unwrap()
+    );
+    assert_eq!(range.ask, Decimal::from_str("3.5350001").unwrap());
+    assert_eq!(range.bid, Decimal::from_str("3.465").unwrap());
+
+    assert_eq!(asks.len(), 3);
+    assert_eq!(bids.len(), 3);
+
+    assert_eq!(asks[0].start, Decimal::from_str("3.5350001").unwrap());
+    assert_eq!(
+        asks[0].total,
+        Decimal::from_str("37129489.503669772783849206").unwrap()
+    );
+
+    assert_eq!(bids[0].start, Decimal::from_str("3.465").unwrap());
+    assert_eq!(
+        bids[0].total,
+        Decimal::from_str("136528395.368027048758656383").unwrap()
+    );
+
+    let total_asks = asks.iter().fold(Decimal::zero(), |a, v| a + v.total);
+    let total_bids = bids.iter().fold(Decimal::zero(), |a, v| a + v.total);
+    assert!(total_asks <= range.base);
+    assert!(total_bids <= range.quote);
+}
+
+#[test]
+fn scl_skew_changes_distribution() {
+    let mut deps = mock_dependencies();
+    let tick = Tick::new(8);
+    let owner = Addr::unchecked("owner");
+    let delta = Decimal::permille(100);
+
+    let high = Decimal::from_str("4").unwrap();
+    let low = Decimal::from_str("3").unwrap();
+    let spread = Decimal::permille(10);
+    let base = Decimal::from_str("100000000").unwrap();
+    let quote = Decimal::from_str("401992761").unwrap();
+
+    // Uniform (skew=0)
+    let range_uniform = Range::new(
+        deps.as_mut().storage,
+        &tick,
+        &Decimal::zero(),
+        owner.clone(),
+        RangeConfig {
+            high,
+            low,
+            skew: SignedDecimal::zero(),
+            spread,
+            fee: Decimal::zero(),
+        },
+        (base, quote),
+    )
+    .unwrap();
+    range_uniform.save(deps.as_mut().storage).unwrap();
+
+    let uniform_asks: Vec<RangeOffer> =
+        RangeOfferIter::new(deps.as_ref().storage, &Side::Base, &delta).collect();
+
+    Range::map()
+        .remove(deps.as_mut().storage, range_uniform.idx.u128())
+        .unwrap();
+
+    // Positive skew
+    let range_positive = Range::new(
+        deps.as_mut().storage,
+        &tick,
+        &Decimal::zero(),
+        owner.clone(),
+        RangeConfig {
+            high,
+            low,
+            skew: SignedDecimal::from_str("0.8").unwrap(),
+            spread,
+            fee: Decimal::zero(),
+        },
+        (base, quote),
+    )
+    .unwrap();
+    range_positive.save(deps.as_mut().storage).unwrap();
+
+    let positive_asks: Vec<RangeOffer> =
+        RangeOfferIter::new(deps.as_ref().storage, &Side::Base, &delta).collect();
+
+    Range::map()
+        .remove(deps.as_mut().storage, range_positive.idx.u128())
+        .unwrap();
+
+    // Negative skew
+    let range_negative = Range::new(
+        deps.as_mut().storage,
+        &tick,
+        &Decimal::zero(),
+        owner.clone(),
+        RangeConfig {
+            high,
+            low,
+            skew: SignedDecimal::from_str("-0.8").unwrap(),
+            spread,
+            fee: Decimal::zero(),
+        },
+        (base, quote),
+    )
+    .unwrap();
+    range_negative.save(deps.as_mut().storage).unwrap();
+
+    let negative_asks: Vec<RangeOffer> =
+        RangeOfferIter::new(deps.as_ref().storage, &Side::Base, &delta).collect();
+
+    assert!(!uniform_asks.is_empty());
+    assert!(!positive_asks.is_empty());
+    assert!(!negative_asks.is_empty());
+
+    let uniform_first = uniform_asks.first().unwrap().total;
+    let uniform_last = uniform_asks.last().unwrap().total;
+    let positive_first = positive_asks.first().unwrap().total;
+    let positive_last = positive_asks.last().unwrap().total;
+    let negative_first = negative_asks.first().unwrap().total;
+    let negative_last = negative_asks.last().unwrap().total;
+
+    let uniform_ratio = uniform_first / uniform_last;
+    let positive_ratio = positive_first / positive_last;
+    let negative_ratio = negative_first / negative_last;
+
+    // Ratios should differ between skew configurations
+    assert!(positive_ratio != uniform_ratio);
+    assert!(negative_ratio != uniform_ratio);
+    assert!(positive_ratio != negative_ratio);
+
+    // Totals must not exceed base
+    let uniform_total: Decimal = uniform_asks.iter().map(|o| o.total).sum();
+    let positive_total: Decimal = positive_asks.iter().map(|o| o.total).sum();
+    let negative_total: Decimal = negative_asks.iter().map(|o| o.total).sum();
+
+    assert!(uniform_total <= base);
+    assert!(positive_total <= base);
+    assert!(negative_total <= base);
+}
+
+#[test]
+fn scl_deposit_tracks_base_quote() {
+    let mut deps = mock_dependencies();
+    let tick = Tick::new(8);
+    let owner = Addr::unchecked("owner");
+
+    let initial_base = Decimal::from_str("100000000").unwrap();
+    let initial_quote = Decimal::from_str("350000000").unwrap();
+
+    let mut range = Range::new(
+        deps.as_mut().storage,
+        &tick,
+        &Decimal::zero(),
+        owner.clone(),
+        RangeConfig {
+            high: Decimal::from_str("4").unwrap(),
+            low: Decimal::from_str("3").unwrap(),
+            skew: SignedDecimal::from_str("0.5").unwrap(),
+            spread: Decimal::permille(10),
+            fee: Decimal::zero(),
+        },
+        (initial_base, initial_quote),
+    )
+    .unwrap();
+
+    assert_eq!(range.base, Decimal::from_str("100000000").unwrap());
+    assert_eq!(range.quote, Decimal::from_str("350000000").unwrap());
+
+    let initial_price = range.price;
+
+    range.deposit(
+        Decimal::from_str("50000000").unwrap(),
+        Decimal::from_str("175000000").unwrap(),
+    );
+
+    assert_eq!(range.base, Decimal::from_str("150000000").unwrap());
+    assert_eq!(range.quote, Decimal::from_str("525000000").unwrap());
+
+    range.reprice(&tick, &Decimal::zero());
+
+    // Proportional deposit should not significantly change price
+    let price_change = if range.price > initial_price {
+        range.price - initial_price
+    } else {
+        initial_price - range.price
+    };
+    assert!(price_change < Decimal::from_str("0.05").unwrap());
+
+    // Adding only quote increases price
+    let price_before = range.price;
+    range.deposit(Decimal::zero(), Decimal::from_str("200000000").unwrap());
+    range.reprice(&tick, &Decimal::zero());
+    assert!(range.price > price_before);
+
+    // Adding only base decreases price
+    let price_before = range.price;
+    range.deposit(Decimal::from_str("200000000").unwrap(), Decimal::zero());
+    range.reprice(&tick, &Decimal::zero());
+    assert!(range.price < price_before);
+}
+
+#[test]
+fn scl_withdraw_returns_correct_amounts() {
+    let mut deps = mock_dependencies();
+    let tick = Tick::new(8);
+    let owner = Addr::unchecked("owner");
+    let denoms = Denoms::new("base", "quote");
+
+    let mut range = Range::new(
+        deps.as_mut().storage,
+        &tick,
+        &Decimal::zero(),
+        owner.clone(),
+        RangeConfig {
+            high: Decimal::from_str("4").unwrap(),
+            low: Decimal::from_str("3").unwrap(),
+            skew: SignedDecimal::from_str("0.5").unwrap(),
+            spread: Decimal::permille(10),
+            fee: Decimal::zero(),
+        },
+        (
+            Decimal::from_str("100000000").unwrap(),
+            Decimal::from_str("200000000").unwrap(),
+        ),
+    )
+    .unwrap();
+
+    let initial_price = range.price;
+
+    // Withdraw 25%
+    let payout = range.withdraw(&denoms, Decimal::from_str("0.25").unwrap());
+    assert!(payout.is_some());
+
+    let payout = payout.unwrap();
+    assert_eq!(
+        payout,
+        NativeBalance(vec![coin(25000000, "base"), coin(50000000, "quote"),])
+    );
+
+    assert_eq!(range.base, Decimal::from_str("75000000").unwrap());
+    assert_eq!(range.quote, Decimal::from_str("150000000").unwrap());
+
+    range.reprice(&tick, &Decimal::zero());
+
+    // Proportional withdrawal should not change price
+    let price_change = if range.price > initial_price {
+        range.price - initial_price
+    } else {
+        initial_price - range.price
+    };
+    assert!(price_change < Decimal::from_str("0.001").unwrap());
+
+    // Full withdrawal
+    let withdraw_all = range.withdraw(&denoms, Decimal::one());
+    assert!(withdraw_all.is_some());
+
+    let withdraw_all = withdraw_all.unwrap();
+    assert_eq!(
+        withdraw_all,
+        NativeBalance(vec![coin(75000000, "base"), coin(150000000, "quote"),])
+    );
+}
+
+#[test]
+fn scl_swap_updates_reserves_and_price() {
+    let mut deps = mock_dependencies();
+    let tick = Tick::new(8);
+    let owner = Addr::unchecked("owner");
+
+    let mut range = Range::new(
+        deps.as_mut().storage,
+        &tick,
+        &Decimal::zero(),
+        owner.clone(),
+        RangeConfig {
+            high: Decimal::from_str("4").unwrap(),
+            low: Decimal::from_str("3").unwrap(),
+            skew: SignedDecimal::from_str("0.5").unwrap(),
+            spread: Decimal::permille(10),
+            fee: Decimal::zero(),
+        },
+        (
+            Decimal::from_str("100000000").unwrap(),
+            Decimal::from_str("350000000").unwrap(),
+        ),
+    )
+    .unwrap();
+
+    let initial_price = range.price;
+
+    let mut ctx = RangeContext::new(
+        Addr::unchecked("fee"),
+        Decimal::zero(),
+        Denoms::new("base", "quote"),
+        tick.clone(),
+    );
+
+    // Quote swap: add base, deduct quote
+    range.swap(
+        &mut ctx,
+        &Side::Quote,
+        Decimal::from_str("10000000").unwrap(),
+        Decimal::from_str("2857143").unwrap(),
+    );
+
+    assert_eq!(range.base, Decimal::from_str("110000000").unwrap());
+    assert_eq!(range.quote, Decimal::from_str("347142857").unwrap());
+    assert!(range.price < initial_price);
+
+    let price_after_first = range.price;
+
+    // Base swap: add quote, deduct base
+    range.swap(
+        &mut ctx,
+        &Side::Base,
+        Decimal::from_str("17500000").unwrap(),
+        Decimal::from_str("5000000").unwrap(),
+    );
+
+    assert_eq!(range.base, Decimal::from_str("105000000").unwrap());
+    assert_eq!(range.quote, Decimal::from_str("364642857").unwrap());
+    assert!(range.price > price_after_first);
+}
+
+#[test]
+fn scl_multiple_ranges_aggregate() {
+    let mut deps = mock_dependencies();
+    let tick = Tick::new(8);
+    let owner = Addr::unchecked("owner");
+    let delta = Decimal::permille(50);
+
+    let range1 = Range::new(
+        deps.as_mut().storage,
+        &tick,
+        &Decimal::zero(),
+        owner.clone(),
+        RangeConfig {
+            high: Decimal::from_str("4").unwrap(),
+            low: Decimal::from_str("3").unwrap(),
+            skew: SignedDecimal::from_str("0.5").unwrap(),
+            spread: Decimal::permille(10),
+            fee: Decimal::zero(),
+        },
+        (
+            Decimal::from_str("50000000").unwrap(),
+            Decimal::from_str("175000000").unwrap(),
+        ),
+    )
+    .unwrap();
+    range1.save(deps.as_mut().storage).unwrap();
+
+    let range2 = Range::new(
+        deps.as_mut().storage,
+        &tick,
+        &Decimal::zero(),
+        owner.clone(),
+        RangeConfig {
+            high: Decimal::from_str("4").unwrap(),
+            low: Decimal::from_str("3").unwrap(),
+            skew: SignedDecimal::from_str("-0.5").unwrap(),
+            spread: Decimal::permille(10),
+            fee: Decimal::zero(),
+        },
+        (
+            Decimal::from_str("50000000").unwrap(),
+            Decimal::from_str("175000000").unwrap(),
+        ),
+    )
+    .unwrap();
+    range2.save(deps.as_mut().storage).unwrap();
+
+    let range3 = Range::new(
+        deps.as_mut().storage,
+        &tick,
+        &Decimal::zero(),
+        owner.clone(),
+        RangeConfig {
+            high: Decimal::from_str("4").unwrap(),
+            low: Decimal::from_str("3").unwrap(),
+            skew: SignedDecimal::zero(),
+            spread: Decimal::permille(10),
+            fee: Decimal::zero(),
+        },
+        (
+            Decimal::from_str("50000000").unwrap(),
+            Decimal::from_str("175000000").unwrap(),
+        ),
+    )
+    .unwrap();
+    range3.save(deps.as_mut().storage).unwrap();
+
+    let asks: Vec<RangeOffer> =
+        RangeOfferIter::new(deps.as_ref().storage, &Side::Base, &delta).collect();
+
+    // Overlapping ranges produce slices with multiple ranges
+    let multi_range_slices: Vec<_> = asks.iter().filter(|o| o.ranges.len() > 1).collect();
+    assert!(!multi_range_slices.is_empty());
+
+    for slice in &multi_range_slices {
+        assert!(slice.ranges.len() <= 3);
+    }
+
+    // Total offered must not exceed combined base
+    let total_offered: Decimal = asks.iter().map(|o| o.total).sum();
+    let combined_base = range1.base + range2.base + range3.base;
+    assert!(total_offered <= combined_base);
+
+    // Per-range totals must not exceed individual base
+    let mut per_range_totals: BTreeMap<Uint128, Decimal> = BTreeMap::new();
+    for offer in &asks {
+        for (r, amt) in &offer.ranges {
+            *per_range_totals.entry(r.idx).or_default() += *amt;
+        }
+    }
+
+    assert!(
+        per_range_totals
+            .get(&range1.idx)
+            .unwrap_or(&Decimal::zero())
+            <= &range1.base
+    );
+    assert!(
+        per_range_totals
+            .get(&range2.idx)
+            .unwrap_or(&Decimal::zero())
+            <= &range2.base
+    );
+    assert!(
+        per_range_totals
+            .get(&range3.idx)
+            .unwrap_or(&Decimal::zero())
+            <= &range3.base
+    );
+}
+
+#[test]
+fn scl_swap_via_iterator() {
+    let mut deps = mock_dependencies();
+    let tick = Tick::new(8);
+    let owner = Addr::unchecked("owner");
+
+    let range = Range::new(
+        deps.as_mut().storage,
+        &tick,
+        &Decimal::zero(),
+        owner.clone(),
+        RangeConfig {
+            high: Decimal::from_str("4").unwrap(),
+            low: Decimal::from_str("3").unwrap(),
+            skew: SignedDecimal::from_str("0.3").unwrap(),
+            spread: Decimal::permille(10),
+            fee: Decimal::zero(),
+        },
+        (
+            Decimal::from_str("100000000").unwrap(),
+            Decimal::from_str("401992761").unwrap(),
+        ),
+    )
+    .unwrap();
+
+    let initial_base = range.base;
+    let initial_quote = range.quote;
+    let initial_price = range.price;
+
+    let deps_mut = deps.as_mut();
+    range.save(deps_mut.storage).unwrap();
+
+    let mut swapper = Swapper::new(
+        CONTRACT_NAME,
+        RangeContext::new(
+            Addr::unchecked("fee"),
+            Decimal::zero(),
+            Denoms::new("base", "quote"),
+            tick.clone(),
+        ),
+        Uint128::new(1000000),
+        rujira_rs::fin::SwapRequest::Yolo {
+            to: None,
+            callback: None,
+        },
+        Decimal::zero(),
+    );
+
+    let res = {
+        let mut iter = RangeOfferIter::new(deps_mut.storage, &Side::Base, &Decimal::permille(50));
+        swapper.swap(&mut iter).unwrap()
+    };
+
+    assert!(res.consumed_offer > Uint128::zero());
+    assert!(res.return_amount > Uint128::zero());
+
+    swapper
+        .context
+        .commit(deps_mut.storage, Response::default())
+        .unwrap();
+
+    let updated_range = Range::load(deps.as_ref().storage, Uint128::one()).unwrap();
+
+    // After buying base: base decreases, quote increases, price increases
+    assert!(updated_range.base < initial_base);
+    assert!(updated_range.quote > initial_quote);
+    assert!(updated_range.price > initial_price);
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig { cases: 128, ..ProptestConfig::default() })]
+    #[test]
+    fn range_swap_invariants(
+        low in 1_000u64..900_000u64,
+        width in 1u64..900_000u64,
+        skew_milli in -990i64..991i64,
+        spread_permille in 2u64..900u64,
+        range_fee_permille in 0u64..450u64,
+        base in 1_000_000u128..2_000_000_000_000_000u128,
+        quote in 1_000_000u128..2_000_000_000_000_000u128,
+        initial_offer_quote in 1u128..2_000_000_000_000_000u128,
+        delta_permille in 1u64..200u64,
+        swapper_fee_permille in 0u64..450u64,
+    ) {
+        prop_assume!(spread_permille > range_fee_permille + swapper_fee_permille);
+        let high = low + width;
+
+        let mut deps = mock_dependencies();
+        let tick = Tick::new(8);
+        let owner = Addr::unchecked("owner");
+
+        let abs = skew_milli.unsigned_abs();
+        let skew_str = format!(
+            "{}{}.{:03}",
+            if skew_milli < 0 { "-" } else { "" },
+            abs / 1000,
+            abs % 1000
+        );
+        let skew = SignedDecimal::from_str(&skew_str).unwrap();
+        let spread = Decimal::permille(spread_permille);
+        let range_fee = Decimal::permille(range_fee_permille);
+        let swapper_fee = Decimal::permille(swapper_fee_permille);
+        let delta = Decimal::permille(delta_permille);
+        let low_price = Decimal::from_atomics(low as u128, 0).unwrap();
+        let high_price = Decimal::from_atomics(high as u128, 0).unwrap();
+        let mid_price = (high_price + low_price) * Decimal::from_ratio(1u128, 2u128);
+
+        Range::new(
+            deps.as_mut().storage,
+            &tick,
+            &Decimal::zero(),
+            owner,
+            RangeConfig {
+                high: high_price,
+                low: low_price,
+                skew,
+                spread,
+                fee: range_fee,
+            },
+            (
+                Decimal::from_atomics(base, 0).unwrap(),
+                Decimal::from_atomics(quote, 0).unwrap(),
+            ),
+        )
+        .unwrap().save(deps.as_mut().storage).unwrap();
+
+        let initial_range = Range::load(deps.as_ref().storage, Uint128::one()).unwrap();
+        let offer_quote = Uint128::new(initial_offer_quote.min(quote).max(1));
+
+        let mut quote_swapper = Swapper::new(
+            CONTRACT_NAME,
+            RangeContext::new(
+                Addr::unchecked("fee"),
+                Decimal::zero(),
+                Denoms::new("base", "quote"),
+                tick.clone(),
+            ),
+            offer_quote,
+            SwapRequest::Yolo {
+                to: None,
+                callback: None,
+            },
+            swapper_fee,
+        );
+        let quote_res = {
+            let mut iter = RangeOfferIter::new(deps.as_mut().storage, &Side::Quote, &delta);
+            quote_swapper.swap(&mut iter).unwrap()
+        };
+        // Both must be zero or both non-zero
+        prop_assert_eq!(quote_res.consumed_offer.is_zero(), quote_res.return_amount.is_zero());
+        // No fills when bid/ask are outside the range — valid, no swap to verify
+        if quote_res.consumed_offer.is_zero() {
+            return Ok(());
+        }
+        quote_swapper
+            .context
+            .commit(deps.as_mut().storage, Response::default())
+            .unwrap();
+
+        let mut base_swapper = Swapper::new(
+            CONTRACT_NAME,
+            RangeContext::new(
+                Addr::unchecked("fee"),
+                Decimal::zero(),
+                Denoms::new("base", "quote"),
+                tick,
+            ),
+            quote_res.return_amount,
+            SwapRequest::Yolo {
+                to: None,
+                callback: None,
+            },
+            swapper_fee,
+        );
+        let base_res = {
+            let mut iter = RangeOfferIter::new(deps.as_mut().storage, &Side::Base, &delta);
+            base_swapper.swap(&mut iter).unwrap()
+        };
+        prop_assert_eq!(base_res.consumed_offer.is_zero(), base_res.return_amount.is_zero());
+        if base_res.consumed_offer.is_zero() {
+            return Ok(());
+        }
+        base_swapper
+            .context
+            .commit(deps.as_mut().storage, Response::default())
+            .unwrap();
+
+        let final_range = Range::load(deps.as_ref().storage, Uint128::one()).unwrap();
+        let mid256 = Decimal256::from(mid_price);
+        let initial_value_quote = Decimal256::from(initial_range.quote)
+            + Decimal256::from(initial_range.base) * mid256;
+        // Total equity includes reserves AND collected fees
+        let final_value_quote = Decimal256::from(final_range.quote)
+            + Decimal256::from(final_range.fees[1])
+            + (Decimal256::from(final_range.base) + Decimal256::from(final_range.fees[0])) * mid256;
+
+        prop_assert!(
+            final_value_quote >= initial_value_quote,
+            "total equity should not decrease; value {} -> {}, mid_price={}, base {} -> {}, quote {} -> {}, fees [{}, {}]",
+            initial_value_quote,
+            final_value_quote,
+            mid_price,
+            initial_range.base,
+            final_range.base,
+            initial_range.quote,
+            final_range.quote,
+            final_range.fees[0],
+            final_range.fees[1],
+        );
+
+        // Principal (reserves only, no fees) should also be preserved when spread > fees
+        let principal_value = Decimal256::from(final_range.quote)
+            + Decimal256::from(final_range.base) * mid256;
+
+        prop_assert!(
+            principal_value >= initial_value_quote,
+            "principal should not decrease; value {} -> {}, mid_price={}, base {} -> {}, quote {} -> {}, fees [{}, {}]",
+            initial_value_quote,
+            principal_value,
+            mid_price,
+            initial_range.base,
+            final_range.base,
+            initial_range.quote,
+            final_range.quote,
+            final_range.fees[0],
+            final_range.fees[1],
+        );
+    }
+
+    #[test]
+    fn no_over_bidding_per_range_both_sides(
+        low in 1_000u64..100_000u64,
+        width in 1u64..50_000u64,
+        base in 1u128..10_000_000u128,
+        quote in 1u128..10_000_000u128,
+        spread_permille in 1u64..900u64,
+        skew_milli in -1_999i64..2_000i64,
+        delta_permille in 1u64..200u64,
+    ) {
+        let mut deps = mock_dependencies();
+        let tick = Tick::new(8);
+        let owner = Addr::unchecked("owner");
+
+        let high = low + width;
+        let abs = skew_milli.unsigned_abs();
+        let skew_str = format!(
+            "{}{}.{:03}",
+            if skew_milli < 0 { "-" } else { "" },
+            abs / 1000,
+            abs % 1000
+        );
+        let skew = SignedDecimal::from_str(&skew_str).unwrap();
+
+        let range = Range::new(
+            deps.as_mut().storage,
+            &tick,
+            &Decimal::zero(),
+            owner,
+            RangeConfig {
+                high: Decimal::from_atomics(high as u128, 0).unwrap(),
+                low: Decimal::from_atomics(low as u128, 0).unwrap(),
+                skew,
+                spread: Decimal::permille(spread_permille),
+                fee: Decimal::zero(),
+            },
+            (
+                Decimal::from_atomics(base, 0).unwrap(),
+                Decimal::from_atomics(quote, 0).unwrap(),
+            ),
+        )
+        .unwrap();
+        range.save(deps.as_mut().storage).unwrap();
+
+        let delta = Decimal::permille(delta_permille);
+        let offers_base: Vec<RangeOffer> =
+            RangeOfferIter::new(deps.as_ref().storage, &Side::Base, &delta).collect();
+        let offers_quote: Vec<RangeOffer> =
+            RangeOfferIter::new(deps.as_ref().storage, &Side::Quote, &delta).collect();
+
+        let total_base: Decimal = offers_base
+            .iter()
+            .flat_map(|o| o.ranges.iter().map(|(_r, amount)| *amount))
+            .sum();
+        let total_quote: Decimal = offers_quote
+            .iter()
+            .flat_map(|o| o.ranges.iter().map(|(_r, amount)| *amount))
+            .sum();
+
+        prop_assert!(
+            total_base <= range.base,
+            "base over-offer: total={total_base}, cap={}",
+            range.base
+        );
+        prop_assert!(
+            total_quote <= range.quote,
+            "quote over-offer: total={total_quote}, cap={}",
+            range.quote
+        );
+    }
+}
+
+#[test]
+fn scl_price_stays_in_bounds() {
+    let high = Decimal::from_str("4").unwrap();
+    let low = Decimal::from_str("3").unwrap();
+
+    // High positive skew, mostly quote
+    let scl = Scl::new(high, low, SignedDecimal::from_str("0.9").unwrap());
+    let price = scl.price(
+        Decimal::from_str("100").unwrap(),
+        Decimal::from_str("1000000").unwrap(),
+    );
+    assert!(price >= low);
+    assert!(price <= high);
+
+    // High negative skew, mostly quote
+    let scl = Scl::new(high, low, SignedDecimal::from_str("-0.9").unwrap());
+    let price = scl.price(
+        Decimal::from_str("100").unwrap(),
+        Decimal::from_str("1000000").unwrap(),
+    );
+    assert!(price >= low);
+    assert!(price <= high);
+
+    // Mostly base
+    let scl = Scl::new(high, low, SignedDecimal::from_str("0.5").unwrap());
+    let price = scl.price(
+        Decimal::from_str("1000000").unwrap(),
+        Decimal::from_str("1").unwrap(),
+    );
+    assert!(price >= low);
+    assert!(price <= high);
+
+    // Extreme positive skew
+    let scl = Scl::new(high, low, SignedDecimal::from_str("0.99").unwrap());
+    let price = scl.price(
+        Decimal::from_str("500000").unwrap(),
+        Decimal::from_str("500000").unwrap(),
+    );
+    assert!(price >= low);
+    assert!(price <= high);
+
+    // Extreme negative skew
+    let scl = Scl::new(high, low, SignedDecimal::from_str("-0.99").unwrap());
+    let price = scl.price(
+        Decimal::from_str("500000").unwrap(),
+        Decimal::from_str("500000").unwrap(),
+    );
+    assert!(price >= low);
+    assert!(price <= high);
+}
+
+#[test]
+fn scl_withdraw_preserves_price_ratio() {
+    let mut deps = mock_dependencies();
+    let tick = Tick::new(8);
+    let owner = Addr::unchecked("owner");
+    let denoms = Denoms::new("base", "quote");
+
+    let mut range = Range::new(
+        deps.as_mut().storage,
+        &tick,
+        &Decimal::zero(),
+        owner.clone(),
+        RangeConfig {
+            high: Decimal::from_str("4").unwrap(),
+            low: Decimal::from_str("3").unwrap(),
+            skew: SignedDecimal::from_str("0.5").unwrap(),
+            spread: Decimal::permille(10),
+            fee: Decimal::zero(),
+        },
+        (
+            Decimal::from_str("100000000").unwrap(),
+            Decimal::from_str("200000000").unwrap(),
+        ),
+    )
+    .unwrap();
+
+    let initial_price = range.price;
+    let initial_ratio = range.quote / range.base;
+
+    range.withdraw(&denoms, Decimal::from_str("0.5").unwrap());
+    range.reprice(&tick, &Decimal::zero());
+
+    // Price should not change significantly
+    let price_diff = if range.price > initial_price {
+        range.price - initial_price
+    } else {
+        initial_price - range.price
+    };
+    assert!(price_diff < Decimal::from_str("0.001").unwrap());
+
+    // Ratio should not change significantly
+    let final_ratio = range.quote / range.base;
+    let ratio_diff = if final_ratio > initial_ratio {
+        final_ratio - initial_ratio
+    } else {
+        initial_ratio - final_ratio
+    };
+    assert!(ratio_diff < Decimal::from_str("0.001").unwrap());
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig { cases: 64, ..ProptestConfig::default() })]
+    #[test]
+    fn scl_range_offer_iter_invariants(range_inputs in prop::collection::vec(
+        (100000u64..900000u64).prop_flat_map(|low| {
+            (
+                Just(low),
+                (low + 1)..1_000_000u64,
+                1u128..1_000_000u128,
+                1u128..1_000_000u128,
+                1u64..900u64,
+                -100i64..100i64, // skew * 100
+            )
+        }),
+        1..10
+    )) {
+        let mut deps = mock_dependencies();
+        let tick = Tick::new(6);
+        let owner = Addr::unchecked("owner");
+        let mut ranges: BTreeMap<Uint128, Range> = BTreeMap::new();
+
+        for (low, high, base, quote, spread_permille, skew_100) in range_inputs {
+            let skew = SignedDecimal::from_str(&format!("0.{:02}", skew_100.abs())).unwrap();
+            let skew = if skew_100 < 0 { -skew } else { skew };
+
+            let range = Range::new(
+                deps.as_mut().storage,
+                &tick,
+                &Decimal::zero(),
+                owner.clone(),
+                RangeConfig {
+                    high: Decimal::from_atomics(high as u128, 0).unwrap(),
+                    low: Decimal::from_atomics(low as u128, 0).unwrap(),
+                    skew,
+                    spread: Decimal::permille(spread_permille),
+                    fee: Decimal::zero(),
+                },
+                (Decimal::from_atomics(base, 0).unwrap(), Decimal::from_atomics(quote, 0).unwrap()),
+            )
+            .unwrap();
+
+            // Price should always be in range
+            prop_assert!(range.price >= Decimal::from_atomics(low as u128, 0).unwrap());
+            prop_assert!(range.price <= Decimal::from_atomics(high as u128, 0).unwrap());
+
+            range.save(deps.as_mut().storage).unwrap();
+            ranges.insert(range.idx, range);
+        }
+
+        let delta = Decimal::permille(50);
+        assert_range_offer_invariants(deps.as_ref().storage, Side::Base, delta, &ranges)?;
+        assert_range_offer_invariants(deps.as_ref().storage, Side::Quote, delta, &ranges)?;
+    }
+}
+
+#[test]
+fn multiindex_moves_zero_liquidity_ranges() {
+    let mut deps = mock_dependencies();
+    let tick = Tick::new(8);
+    let owner = Addr::unchecked("owner");
+
+    // Range 1: base=0 (no ask liquidity) - moved to end of asks
+    let range_1 = Range::new(
+        deps.as_mut().storage,
+        &tick,
+        &Decimal::zero(),
+        owner.clone(),
+        RangeConfig {
+            high: Decimal::one(),
+            low: Decimal::from_str("0.9").unwrap(),
+            skew: SignedDecimal::zero(),
+            spread: Decimal::permille(1),
+            fee: Decimal::zero(),
+        },
+        (Decimal::zero(), Decimal::from_str("1000").unwrap()),
+    )
+    .unwrap();
+    range_1.save(deps.as_mut().storage).unwrap();
+
+    // Range 2: quote=0 (no bid liquidity) - moved to end of bids
+    let range_2 = Range::new(
+        deps.as_mut().storage,
+        &tick,
+        &Decimal::zero(),
+        owner.clone(),
+        RangeConfig {
+            high: Decimal::from_str("1.1").unwrap(),
+            low: Decimal::one(),
+            skew: SignedDecimal::zero(),
+            spread: Decimal::permille(1),
+            fee: Decimal::zero(),
+        },
+        (Decimal::from_str("1000").unwrap(), Decimal::zero()),
+    )
+    .unwrap();
+    range_2.save(deps.as_mut().storage).unwrap();
+
+    // Range 3: has both base and quote - appears normally in both indexes
+    let range_3 = Range::new(
+        deps.as_mut().storage,
+        &tick,
+        &Decimal::zero(),
+        owner.clone(),
+        RangeConfig {
+            high: Decimal::from_str("1.05").unwrap(),
+            low: Decimal::from_str("0.95").unwrap(),
+            skew: SignedDecimal::zero(),
+            spread: Decimal::permille(1),
+            fee: Decimal::zero(),
+        },
+        (
+            Decimal::from_str("1000").unwrap(),
+            Decimal::from_str("1000").unwrap(),
+        ),
+    )
+    .unwrap();
+    range_3.save(deps.as_mut().storage).unwrap();
+
+    // ASKS (ascending): range_1 (base=0) should be last
+    let asks: Vec<Range> = Range::map()
+        .idx
+        .asks
+        .range(deps.as_ref().storage, None, None, Order::Ascending)
+        .filter_map(|r| r.ok().map(|(_, range)| range))
+        .collect();
+
+    assert_eq!(asks.len(), 3);
+    assert_eq!(asks.last().unwrap().idx, range_1.idx);
+    assert!(asks.last().unwrap().base.is_zero());
+
+    // BIDS (descending): range_2 (quote=0) should be last
+    let bids: Vec<Range> = Range::map()
+        .idx
+        .bids
+        .range(deps.as_ref().storage, None, None, Order::Descending)
+        .filter_map(|r| r.ok().map(|(_, range)| range))
+        .collect();
+
+    assert_eq!(bids.len(), 3);
+    assert_eq!(bids.last().unwrap().idx, range_2.idx);
+    assert!(bids.last().unwrap().quote.is_zero());
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig { cases: 256, ..ProptestConfig::default() })]
+    #[test]
+    fn scl_slices_never_exceed_reserves(
+        low in 1_000u64..100_000u64,
+        width in 1u64..50_000u64,
+        base in 1u128..10_000_000u128,
+        quote in 1u128..10_000_000u128,
+        skew_milli in -1_999i64..2_000i64,
+        n_slices in 2u64..20u64,
+    ) {
+        let high_raw = low + width;
+        let high = Decimal::from_atomics(high_raw as u128, 0).unwrap();
+        let low = Decimal::from_atomics(low as u128, 0).unwrap();
+        let base = Decimal::from_atomics(base, 0).unwrap();
+        let quote = Decimal::from_atomics(quote, 0).unwrap();
+
+        let abs = skew_milli.unsigned_abs();
+        let skew_str = format!(
+            "{}{}.{:03}",
+            if skew_milli < 0 { "-" } else { "" },
+            abs / 1000,
+            abs % 1000
+        );
+        let skew = SignedDecimal::from_str(&skew_str).unwrap();
+        let scl = Scl::new(high, low, skew);
+
+        // Price at midpoint
+        let price = (high + low) / Decimal::from_ratio(2u64, 1u64);
+        let step = (high - price) / Decimal::from_atomics(n_slices as u128, 0).unwrap();
+
+        // Sum base across ask-side slices (price → high)
+        let mut total_base = Decimal::zero();
+        for i in 0..n_slices {
+            let s = price + step * Decimal::from_atomics(i as u128, 0).unwrap();
+            let e = s + step;
+            let amt = scl.amount_in_slice(&Side::Base, base, quote, price, s, e);
+            total_base += amt;
+        }
+
+        // Sum quote across bid-side slices (price → low)
+        let bid_step = (price - low) / Decimal::from_atomics(n_slices as u128, 0).unwrap();
+        let mut total_quote = Decimal::zero();
+        for i in 0..n_slices {
+            let s = price - bid_step * Decimal::from_atomics(i as u128, 0).unwrap();
+            let e = s - bid_step;
+            let amt = scl.amount_in_slice(&Side::Quote, base, quote, price, s, e);
+            total_quote += amt;
+        }
+
+        prop_assert!(
+            total_base <= base,
+            "base over-offer: total={total_base}, reserves={base}, skew={skew_str}"
+        );
+        prop_assert!(
+            total_quote <= quote,
+            "quote over-offer: total={total_quote}, reserves={quote}, skew={skew_str}"
+        );
+    }
+}
+
+/// Verify that skew values in (-2, 2) produce non-negative slice amounts,
+/// and that higher positive σ increases concentration toward the high end.
+#[test]
+fn skew_distribution_stays_valid() {
+    let high = Decimal::from_str("1.1").unwrap();
+    let low = Decimal::from_str("1.0").unwrap();
+    let base = Decimal::from_str("1000000").unwrap();
+    let quote = Decimal::from_str("1000000").unwrap();
+    let price = Decimal::from_str("1.05").unwrap();
+
+    // Slice near the high end — positive skew should concentrate here
+    let p_hi_start = Decimal::from_str("1.08").unwrap();
+    let p_hi_end = Decimal::from_str("1.1").unwrap();
+
+    // Subdivide the ask side into 10 slices to check every sub-slice is non-negative
+    let n_slices = 10u64;
+    let ask_lo = Decimal::from_str("1.05").unwrap();
+    let ask_hi = high;
+    let step = (ask_hi - ask_lo) / Decimal::from_atomics(n_slices as u128, 0).unwrap();
+
+    let skews = [
+        "0", "0.5", "1", "1.5", "1.999", "-0.5", "-1", "-1.5", "-1.999",
+    ];
+
+    let mut prev_positive_hi_amt = Decimal::zero();
+
+    for skew_str in skews {
+        let skew = SignedDecimal::from_str(skew_str).unwrap();
+        let scl = Scl::new(high, low, skew);
+
+        // Every sub-slice must produce a non-negative amount
+        for i in 0..n_slices {
+            let s = ask_lo + step * Decimal::from_atomics(i as u128, 0).unwrap();
+            let e = s + step;
+            let amt = scl.amount_in_slice(&Side::Base, base, quote, price, s, e);
+            assert!(
+                amt >= Decimal::zero(),
+                "skew={skew_str}: negative base in slice [{s}, {e}]: {amt}"
+            );
+        }
+
+        // Quote-side sub-slices
+        let bid_lo = low;
+        let bid_hi = Decimal::from_str("1.05").unwrap();
+        let bid_step = (bid_hi - bid_lo) / Decimal::from_atomics(n_slices as u128, 0).unwrap();
+        for i in 0..n_slices {
+            let s = bid_hi - bid_step * Decimal::from_atomics(i as u128, 0).unwrap();
+            let e = s - bid_step;
+            let amt = scl.amount_in_slice(&Side::Quote, base, quote, price, s, e);
+            assert!(
+                amt >= Decimal::zero(),
+                "skew={skew_str}: negative quote in slice [{s}, {e}]: {amt}"
+            );
+        }
+
+        // Concentration check: for increasing positive skew, hi-slice base amount grows
+        let hi_base = scl.amount_in_slice(&Side::Base, base, quote, price, p_hi_start, p_hi_end);
+
+        if skew > SignedDecimal::zero() {
+            assert!(
+                hi_base >= prev_positive_hi_amt,
+                "skew={skew_str}: hi-slice base {hi_base} < previous {prev_positive_hi_amt} — monotonicity broken"
+            );
+            prev_positive_hi_amt = hi_base;
+        }
+
+        eprintln!("skew={skew_str:>5}: hi_base={hi_base}");
+    }
+}
